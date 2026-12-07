@@ -1,0 +1,73 @@
+name: Canvas Course Export
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: List enrolled classes or export one class
+        type: choice
+        options: [list, export]
+        default: list
+      course:
+        description: Course ID or unique course code/name (export mode)
+        type: string
+        required: false
+  push:
+    branches: [main]
+    paths:
+      - export_canvas_course.py
+      - tests/test_canvas_course_export.py
+      - .github/workflows/canvas-course-export.yml
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests
+      - run: python -m unittest discover -s tests -p test_canvas_course_export.py -v
+  export:
+    if: github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Protect private course data
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+        run: |
+          if [ "$PRIVATE_REPO" != "true" ]; then
+            echo "::error::Course exports are disabled in public repositories. Use the local exporter or make this repository private before dispatching."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install requests
+      - name: Run selected action
+        env:
+          CANVAS_TOKEN: ${{ secrets.CANVAS_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          COURSE: ${{ inputs.course }}
+        run: |
+          if [ "$MODE" = "list" ]; then
+            python export_canvas_course.py --list
+          elif [ -n "$COURSE" ]; then
+            python export_canvas_course.py --course "$COURSE" --output "$RUNNER_TEMP/canvas-export"
+          else
+            echo "::error::Enter a course ID or unique name in export mode."
+            exit 1
+          fi
+      - name: Downloadable private course archive
+        if: inputs.mode == 'export'
+        uses: actions/upload-artifact@v4
+        with:
+          name: canvas-course-export
+          path: ${{ runner.temp }}/canvas-export/*.zip
+          retention-days: 3
+          if-no-files-found: error
