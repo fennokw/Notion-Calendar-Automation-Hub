@@ -88,5 +88,89 @@ class ExportTests(unittest.TestCase):
                 self.assertIn('files/10-notes.pdf', z.namelist())
                 self.assertEqual(json.loads(z.read('MANIFEST.json'))['course']['id'], 7)
 
+
+    def test_link_only_homework_and_solutions(self):
+        api = Mock()
+        api.base = 'https://canvas.example.edu'
+        course = {'id': 7, 'name': 'Course', 'course_code': 'TEST'}
+        def one(path, params=None):
+            if '/files/' in path:
+                fid = int(path.split('/')[-1])
+                return {'id': fid, 'hidden_for_user': True, 'locked_for_user': False,
+                        'display_name': f'handout-{fid}.pdf', 'url': f'https://canvas.example.edu/files/{fid}/download'}
+            return {}
+        # Reproduce the real link-only pattern using entirely synthetic IDs
+        # and verifier values. Include the data-display-name variant.
+        body = ''.join(f'<a class="instructure_file_link inline_disabled" '
+                       f'{"title" if fid % 2 else "data-display-name"}="handout-{fid}.pdf" '
+                       f'href="https://canvas.example.edu/courses/7/files/{fid}?verifier=test-only&amp;wrap=1" '
+                       f'data-api-endpoint="https://canvas.example.edu/api/v1/courses/7/files/{fid}">PDF</a>'
+                       for fid in range(100, 128))
+        def many(path, params=None):
+            if path.endswith('/assignments'):
+                return iter([{'id': 9, 'name': 'Homework', 'description': body}])
+            if path.endswith('/files'):
+                raise ExportError('HTTP 403')
+            return iter([])
+        def download(obj, dest):
+            self.assertIn(f"/courses/7/files/{obj['id']}/download?", obj['url'])
+            self.assertIn('verifier=test-only', obj['url'])
+            self.assertNotIn('wrap=', obj['url'])
+            dest.write_bytes(b'%PDF-example')
+            return 12, 'hash'
+        api.one.side_effect = one
+        api.many.side_effect = many
+        api.download.side_effect = download
+        with tempfile.TemporaryDirectory() as tmp:
+            archive, m = archive_course(api, course, Path(tmp))
+            self.assertEqual(len(m['linked_file_coverage']), 28)
+            self.assertTrue(all(x['status'] == 'downloaded' for x in m['linked_file_coverage']))
+            self.assertEqual(len([x for x in m['resources'] if x['kind'] == 'files']), 28)
+            self.assertEqual(len(m['issues']), 1)
+            self.assertNotIn('test-only', json.dumps(m))
+            with zipfile.ZipFile(archive) as z:
+                self.assertIn('files/127-handout-127.pdf', z.namelist())
+                self.assertIn('Downloaded 28 of 28', z.read('COURSE_INDEX.md').decode())
+
+    def test_locked_and_unlinked_hidden_files_stay_unavailable(self):
+        api = Mock()
+        api.base = 'https://canvas.example.edu'
+        with tempfile.TemporaryDirectory() as tmp:
+            exporter = CourseExport(api, {'id': 7, 'name': 'Course'}, Path(tmp))
+            exporter.remember_attachment('/courses/7/files/10?verifier=fake', '/api/v1/courses/7/files/10', 'locked.pdf', 'assignment')
+            exporter.file({'id': 10, 'locked_for_user': True, 'hidden_for_user': True})
+            exporter.file({'id': 11, 'hidden_for_user': True})
+            api.download.assert_not_called()
+            self.assertEqual(len(exporter.file_failures), 2)
+
+    def test_same_course_only_and_denial_not_bypassed(self):
+        api = Mock()
+        api.base = 'https://canvas.example.edu'
+        with tempfile.TemporaryDirectory() as tmp:
+            exporter = CourseExport(api, {'id': 7, 'name': 'Course'}, Path(tmp))
+            self.assertIsNone(exporter.remember_attachment('/courses/8/files/10', None, 'x.pdf', 'assignment'))
+            self.assertIsNone(exporter.remember_attachment('https://other.example/files/10', None, 'x.pdf', 'assignment'))
+            self.assertIsNone(exporter.remember_attachment('/courses/7/files/10', '/api/v1/courses/7/files/11', 'x.pdf', 'assignment'))
+            exporter.remember_attachment('/courses/7/files/10?verifier=fake', '/api/v1/courses/7/files/10', 'x.pdf', 'assignment')
+            api.download.side_effect = ExportError('HTTP 403')
+            exporter.file({'id': 10, 'hidden_for_user': True, 'url': 'https://canvas.example.edu/files/10/download'})
+            self.assertEqual(api.download.call_count, 1)
+            self.assertEqual(exporter.file_failures[10], 'HTTP 403')
+            self.assertNotIn(10, exporter.file_ids)
+
+    def test_pdf_rejects_non_pdf_bytes(self):
+        from unittest.mock import MagicMock
+        api = Canvas('https://canvas.example.edu', 'fake')
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.headers = {'Content-Type': 'application/octet-stream'}
+        response.iter_content.return_value = [b'not a real PDF']
+        api.request = Mock(return_value=response)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / 'handout.pdf'
+            with self.assertRaisesRegex(ExportError, 'not a PDF'):
+                api.download({'url': '/files/1/download'}, dest)
+            self.assertFalse(dest.exists())
+
 if __name__ == '__main__':
     unittest.main()

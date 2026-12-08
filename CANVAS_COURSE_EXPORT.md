@@ -47,3 +47,7 @@ Never commit archives, extracted course materials or API tokens. The default loc
 ## Tests
 
 Run `python -m unittest discover -s tests -p test_canvas_course_export.py -v`. Tests use mock Canvas responses and no live secrets. The GitHub workflow runs the same tests on relevant pushes.
+
+## Link-only attachments
+
+The exporter resolves PDF and other download links embedded in student-visible assignments, pages, announcements and syllabus content, including Canvas's link-only visibility setting. It retains server-supplied link verifiers only for the local download request, never in the manifest or logs. Original HTML may contain private links; keep exports private. It refuses explicitly locked files and reports server authorization failures instead of attempting to circumvent them. The source index and manifest enumerate referenced files, downloaded/missing status and source pages. A successful archive can still contain missing files; check the coverage warning. The general Files listing may be forbidden while these linked files remain accessible.
